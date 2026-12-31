@@ -1,109 +1,106 @@
-#!/usr/bin/env python3
-"""Continuously monitor the GorillaBot website and report outages."""
-
-from __future__ import annotations
-
-import json
 import logging
 import os
-import signal
-import sys
 import time
 from datetime import datetime, timezone
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
-URL = os.getenv("WATCH_URL", "https://gorillabot.aclclouds.online")
-INTERVAL = max(10, int(os.getenv("CHECK_INTERVAL", "60")))
-TIMEOUT = max(3, int(os.getenv("REQUEST_TIMEOUT", "15")))
-WEBHOOK = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-LOG_FILE = os.getenv("LOG_FILE", "monitor.log")
+import aiohttp
+import discord
+from discord.ext import commands, tasks
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s UTC | %(levelname)s | %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout), logging.FileHandler(LOG_FILE, encoding="utf-8")],
-)
-log = logging.getLogger("gorillabot-monitor")
-running = True
-last_state: str | None = None
+TOKEN = os.getenv("DISCORD_TOKEN") or os.getenv("BOT_TOKEN")
+WATCH_URL = os.getenv("WATCH_URL", "https://gorillabot.aclclouds.online")
+CHECK_INTERVAL = max(30, int(os.getenv("CHECK_INTERVAL", "60")))
+ALERT_CHANNEL_ID = int(os.getenv("ALERT_CHANNEL_ID", "0"))
 
-
-def stop(_signum: int, _frame: object) -> None:
-    global running
-    running = False
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s",
+                    handlers=[logging.StreamHandler(), logging.FileHandler("monitor.log", encoding="utf-8")])
+log = logging.getLogger("gorillabot")
+bot = commands.Bot(command_prefix="!", intents=discord.Intents.default())
+last_state = None
+last_latency = None
+last_checked = None
 
 
-def notify_discord(message: str) -> None:
-    if not WEBHOOK:
-        return
-    payload = json.dumps({"content": message}).encode("utf-8")
-    request = Request(
-        WEBHOOK,
-        data=payload,
-        headers={"Content-Type": "application/json", "User-Agent": "GorillaBotWebsiteMonitor/1.0"},
-        method="POST",
-    )
-    try:
-        with urlopen(request, timeout=TIMEOUT):
-            pass
-    except Exception as exc:
-        log.warning("Discord notification failed: %s", exc)
-
-
-def check_website() -> tuple[bool, str, float]:
-    request = Request(
-        URL,
-        headers={"User-Agent": "GorillaBotWebsiteMonitor/1.0"},
-        method="GET",
-    )
+async def check_website():
+    global last_latency, last_checked
     started = time.monotonic()
+    last_checked = datetime.now(timezone.utc)
     try:
-        with urlopen(request, timeout=TIMEOUT) as response:
-            status = response.status
-            response.read(1024)  # Read a small amount to confirm the response is usable.
-        elapsed = (time.monotonic() - started) * 1000
-        return 200 <= status < 400, f"HTTP {status}", elapsed
-    except HTTPError as exc:
-        elapsed = (time.monotonic() - started) * 1000
-        return 200 <= exc.code < 400, f"HTTP {exc.code}", elapsed
-    except (URLError, TimeoutError, OSError) as exc:
-        elapsed = (time.monotonic() - started) * 1000
-        reason = getattr(exc, "reason", exc)
-        return False, str(reason), elapsed
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(WATCH_URL, allow_redirects=True) as response:
+                last_latency = round((time.monotonic() - started) * 1000)
+                return 200 <= response.status < 400, response.status
+    except Exception as exc:
+        last_latency = round((time.monotonic() - started) * 1000)
+        log.warning("Website check failed: %s", exc)
+        return False, str(exc)
 
 
-def main() -> None:
+async def alert(message):
+    if not ALERT_CHANNEL_ID:
+        log.info("Set ALERT_CHANNEL_ID to enable alerts in a Discord channel.")
+        return
+    channel = bot.get_channel(ALERT_CHANNEL_ID)
+    if channel is None:
+        try:
+            channel = await bot.fetch_channel(ALERT_CHANNEL_ID)
+        except Exception:
+            log.exception("Cannot access alert channel")
+            return
+    await channel.send(message)
+
+
+@tasks.loop(seconds=CHECK_INTERVAL)
+async def monitor():
     global last_state
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-
-    log.info("GorillaBot website monitor started")
-    log.info("Watching %s every %s seconds", URL, INTERVAL)
-    if not WEBHOOK:
-        log.info("Discord alerts are disabled (DISCORD_WEBHOOK_URL is not set)")
-
-    while running:
-        is_up, detail, latency = check_website()
-        state = "UP" if is_up else "DOWN"
-        log.info("%s | %s | %.0f ms", state, detail, latency)
-
-        if last_state is None:
-            notify_discord(f"🟢 GorillaBot monitor started: **{state}** — {URL} ({detail}, {latency:.0f} ms)")
-        elif state != last_state:
-            emoji = "🟢" if is_up else "🔴"
-            message = f"{emoji} GorillaBot website is **{state}**: {URL} — {detail} ({latency:.0f} ms)"
-            log.warning("Website state changed: %s", state)
-            notify_discord(message)
-
-        last_state = state
-        for _ in range(INTERVAL):
-            if not running:
-                break
-            time.sleep(1)
-
-    log.info("Monitor stopped cleanly")
+    up, detail = await check_website()
+    log.info("Website %s | %s | %s ms", "UP" if up else "DOWN", detail, last_latency)
+    if last_state is None:
+        last_state = up
+        await alert(f"GorillaBot monitor started: website is {'ONLINE' if up else 'OFFLINE'} ({detail}).")
+    elif up != last_state:
+        last_state = up
+        await alert(f"Website status changed: {'🟢 ONLINE' if up else '🔴 OFFLINE'} — {WATCH_URL} ({detail}).")
 
 
-if __name__ == "__main__":
-    main()
+@monitor.before_loop
+async def before_monitor():
+    await bot.wait_until_ready()
+
+
+@bot.event
+async def on_ready():
+    log.info("Discord bot online as %s", bot.user)
+    if not monitor.is_running():
+        monitor.start()
+    try:
+        await bot.tree.sync()
+    except Exception:
+        log.exception("Could not sync slash commands")
+
+
+@bot.tree.command(name="ping", description="Check if GorillaBot is online.")
+async def ping(interaction: discord.Interaction):
+    await interaction.response.send_message(f"Pong! {round(bot.latency * 1000)} ms.")
+
+
+@bot.tree.command(name="website", description="Show the monitored website status.")
+async def website(interaction: discord.Interaction):
+    if last_state is None:
+        result = "First check is still pending."
+    else:
+        result = f"**Status:** {'ONLINE' if last_state else 'OFFLINE'}\n**URL:** {WATCH_URL}\n**Response:** {last_latency} ms\n**Checked:** {last_checked.strftime('%H:%M:%S UTC')}"
+    await interaction.response.send_message(result, ephemeral=True)
+
+
+@bot.tree.command(name="check", description="Check the website immediately.")
+async def check(interaction: discord.Interaction):
+    await interaction.response.defer(thinking=True)
+    up, detail = await check_website()
+    await interaction.followup.send(f"**{WATCH_URL}** — {'ONLINE' if up else 'OFFLINE'} ({detail}, {last_latency} ms)")
+
+
+if not TOKEN:
+    raise RuntimeError("Set DISCORD_TOKEN in ACLClouds environment variables.")
+bot.run(TOKEN)
